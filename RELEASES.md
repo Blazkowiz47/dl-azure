@@ -3,6 +3,19 @@
 The main README shows only the latest release. This page preserves the
 release-by-release changes.
 
+## 0.0.30
+
+- Azure MLflow's `upload_interval` accepts a positive integer for every split
+  or a mapping for `train`, `validation`, and `test`; omitted entries default to
+  `1`, preserving uploads on every report
+- metric batches preserve every reported value, step, and receive timestamp;
+  upload intervals do not trigger metric computation or replace earlier reports
+- terminal reports and teardown flush buffered records, with large uploads
+  split at MLflow's request limit and acknowledged chunks removed after success
+- failed uploads retain unsent records in memory for retry; finalization keeps
+  the run attached while records remain instead of closing it prematurely
+- requires `deep-learning-core>=0.1.12,<0.2`
+
 ## 0.0.29
 
 - initial indexed tar staging uses bounded concurrent downloads, configured

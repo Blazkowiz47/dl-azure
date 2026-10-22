@@ -6,6 +6,7 @@
 ## What It Adds
 
 - `AzureComputeExecutor`
+- `AzureMlflowCallback`, with configurable per-split metric batch uploads
 - Azure storage helpers
 - AzCopy helpers
 - Generic Azure dataset base wrappers for compute, streaming, frame, and
@@ -14,6 +15,10 @@
 AzCopy commands are always invoked as argument lists without a shell. Retry
 concurrency is supplied through the child-process environment so local paths
 and blob names remain literal command arguments.
+
+The trainer controls metric computation. The MLflow callback buffers emitted
+reports and controls upload cadence while preserving their steps and timestamps.
+See [metric upload configuration](../../README.md#azure-mlflow-metric-uploads).
 
 ## What It Assumes
 

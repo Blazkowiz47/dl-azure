@@ -6,6 +6,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import mlflow
+from mlflow.entities import Metric
+import pytest
 import torch
 from pytest import MonkeyPatch
 import yaml
@@ -53,7 +55,7 @@ class _DummyMetricPoint:
 
 def test_azure_tracker_and_metrics_source_are_registered() -> None:
     """Importing dl-azure should register tracker, metrics source, and callback."""
-    assert dl_azure.__version__ == "0.0.29"
+    assert dl_azure.__version__ == "0.0.30"
     assert TRACKER_REGISTRY.is_registered("azure_mlflow")
     assert METRICS_SOURCE_REGISTRY.is_registered("azure_mlflow")
     assert CALLBACK_REGISTRY.is_registered("azure_mlflow")
@@ -67,11 +69,7 @@ def test_azure_metrics_source_populates_remote_selection_fields(
     config_path = tmp_path / "backbone_sweep_run.yaml"
     config_path.write_text(
         yaml.dump(
-            {
-                "callbacks": {
-                    "checkpoint": {"monitor": "test/accuracy", "mode": "max"}
-                }
-            },
+            {"callbacks": {"checkpoint": {"monitor": "test/accuracy", "mode": "max"}}},
             sort_keys=False,
         ),
         encoding="utf-8",
@@ -257,9 +255,7 @@ def test_azure_mlflow_tracker_discovers_uri_with_v2_sdk(
     )
     monkeypatch.setattr("dl_azure.trackers.azure_mlflow.MLClient", _FakeMLClient)
 
-    tracker = AzureMlflowTracker(
-        {"azure_config_path": str(azure_config_path)}
-    )
+    tracker = AzureMlflowTracker({"azure_config_path": str(azure_config_path)})
 
     assert tracker._resolve_tracking_uri() == "azureml://v2-tracking"
     assert client_arguments == {
@@ -433,6 +429,16 @@ def test_azure_mlflow_callback_logs_phase_metrics_with_epoch_steps(
             log_artifact=lambda *_args, **_kwargs: None,
             log_artifacts=lambda *_args, **_kwargs: None,
             log_metrics=lambda metrics, step: metric_events.append((metrics, step)),
+            tracking=SimpleNamespace(
+                MlflowClient=lambda **kwargs: SimpleNamespace(
+                    log_batch=lambda run_id, metrics, synchronous: metric_events.append(
+                        (
+                            {metric.key: metric.value for metric in metrics},
+                            metrics[0].step,
+                        )
+                    )
+                )
+            ),
             end_run=lambda: None,
         ),
     )
@@ -466,6 +472,408 @@ def test_azure_mlflow_callback_logs_phase_metrics_with_epoch_steps(
         ({"validation/accuracy": 0.75}, 1),
         ({"general/state/global_step": 32.0}, 1),
     ]
+
+
+@pytest.fixture
+def metric_batches(monkeypatch: MonkeyPatch) -> list[list[Metric]]:
+    """Capture synchronous batch requests without contacting a tracking server."""
+    batches: list[list[Metric]] = []
+    clock = iter(range(1000, 1000000))
+
+    def log_batch(run_id: str, metrics: list[Metric], synchronous: bool) -> None:
+        assert run_id in {"callback-run", "callback-next"}
+        assert synchronous is True
+        batches.append(list(metrics))
+
+    monkeypatch.setattr(
+        mlflow.tracking,
+        "MlflowClient",
+        lambda **kwargs: SimpleNamespace(log_batch=log_batch),
+    )
+    monkeypatch.setattr(
+        "dl_azure.callbacks.mlflow.time", SimpleNamespace(time=lambda: next(clock))
+    )
+    return batches
+
+
+@pytest.mark.parametrize(
+    "interval",
+    [
+        0,
+        -1,
+        True,
+        1.5,
+        "5",
+        None,
+        [],
+        {"other": 1},
+        {"train": 0},
+        {"validation": False},
+        {"test": 2.5},
+        {"train": "10"},
+    ],
+)
+def test_upload_interval_rejects_invalid_configuration(interval: object) -> None:
+    with pytest.raises(ValueError, match="upload_interval"):
+        AzureMlflowCallback(upload_interval=interval)
+
+
+def test_upload_interval_normalization_and_metadata() -> None:
+    assert AzureMlflowCallback(upload_interval=7).upload_interval == {
+        "train": 7,
+        "validation": 7,
+        "test": 7,
+    }
+    configured = {"train": 5000}
+    callback = AzureMlflowCallback(upload_interval=configured)
+    assert callback.upload_interval == {"train": 5000, "validation": 1, "test": 1}
+    assert configured == {"train": 5000}
+    configured["train"] = 2
+    assert callback.upload_interval["train"] == 5000
+    assert AzureMlflowCallback(upload_interval={}).upload_interval == {
+        "train": 1,
+        "validation": 1,
+        "test": 1,
+    }
+    field = next(
+        field for field in callback.CONFIG_FIELDS if field["name"] == "upload_interval"
+    )
+    assert field["default"] == 1
+
+
+@pytest.mark.parametrize(
+    "report_interval,upload_interval,stop,batch_sizes",
+    [
+        (500, 5000, 10000, [10, 10]),
+        (500, 100, 1500, [1, 1, 1]),
+        (20, 5000, 10000, [250, 250]),
+    ],
+)
+def test_uploads_preserve_every_report_without_recomputing_metrics(
+    metric_batches: list[list[Metric]],
+    report_interval: int,
+    upload_interval: int,
+    stop: int,
+    batch_sizes: list[int],
+) -> None:
+    callback = AzureMlflowCallback(upload_interval=upload_interval)
+    trainer = _DummyTrainer()
+    # The callback must never ask the trainer's metric manager for new values.
+    trainer.metric_managers = {
+        "manager": SimpleNamespace(compute=lambda *_: pytest.fail("Recomputed metrics"))
+    }
+    callback.set_trainer(trainer)
+    callback.run = SimpleNamespace(info=SimpleNamespace(run_id="callback-run"))
+    steps = list(range(report_interval, stop + 1, report_interval))
+    for step in steps:
+        callback.on_train_end(step, {"loss": step / 10000})
+        if step < upload_interval:
+            assert metric_batches == []
+    assert [len(batch) for batch in metric_batches] == batch_sizes
+    points = [point for batch in metric_batches for point in batch]
+    assert [(point.key, point.value, point.step) for point in points] == [
+        ("train/loss", step / 10000, step) for step in steps
+    ]
+    assert [point.timestamp for point in points] == [
+        1000000 + index * 1000 for index in range(len(steps))
+    ]
+    assert not callback._pending_metrics
+
+
+def test_split_intervals_and_final_flush_are_independent(
+    metric_batches: list[list[Metric]],
+) -> None:
+    callback = AzureMlflowCallback(
+        upload_interval={"train": 1000, "validation": 2000, "test": 3000}
+    )
+    callback.set_trainer(_DummyTrainer())
+    callback.run = SimpleNamespace(info=SimpleNamespace(run_id="callback-run"))
+    for step in range(500, 3001, 500):
+        callback.on_train_end(step, {"loss": step})
+        callback.on_validation_end(step, {"loss": step})
+        callback.on_test_end(step, {"loss": step})
+    assert [
+        (batch[0].key, [point.step for point in batch]) for batch in metric_batches
+    ] == [
+        ("train/loss", [500, 1000]),
+        ("train/loss", [1500, 2000]),
+        ("validation/loss", [500, 1000, 1500, 2000]),
+        ("train/loss", [2500, 3000]),
+        ("test/loss", [500, 1000, 1500, 2000, 2500, 3000]),
+    ]
+    callback.on_training_end()
+    assert [point.step for point in metric_batches[-1]] == [2500, 3000]
+    assert metric_batches[-1][0].key == "validation/loss"
+    assert not callback._pending_metrics
+
+
+def test_training_and_general_metrics_share_the_upload_schedule(
+    metric_batches: list[list[Metric]],
+) -> None:
+    callback = AzureMlflowCallback(upload_interval={"train": 1000})
+    callback.set_trainer(_DummyTrainer())
+    callback.run = SimpleNamespace(info=SimpleNamespace(run_id="callback-run"))
+    for step in (500, 1000):
+        callback.on_train_end(step, {"loss": 0.5})
+        callback.on_iteration_end(
+            step, {"train/loss": 0.5, "validation/acc": 0.8, "general/lr": 0.01}
+        )
+        if step == 500:
+            assert not metric_batches
+    assert [len(batch) for batch in metric_batches] == [3, 1]
+    assert [(point.key, point.step) for batch in metric_batches for point in batch] == [
+        ("train/loss", 500),
+        ("general/lr", 500),
+        ("train/loss", 1000),
+        ("general/lr", 1000),
+    ]
+
+
+def test_repeated_step_reports_are_preserved_and_irregular_reports_can_flush(
+    metric_batches: list[list[Metric]],
+) -> None:
+    callback = AzureMlflowCallback(upload_interval=1000)
+    callback.set_trainer(_DummyTrainer())
+    callback.run = SimpleNamespace(info=SimpleNamespace(run_id="callback-run"))
+    for step, value in ((600, 1.0), (600, 0.9), (1200, 0.8), (1800, 0.7), (2400, 0.6)):
+        callback.on_train_end(step, {"loss": value})
+    assert [
+        [(point.step, point.value) for point in batch] for batch in metric_batches
+    ] == [
+        [(600, 1.0), (600, 0.9), (1200, 0.8)],
+        [(1800, 0.7), (2400, 0.6)],
+    ]
+
+
+@pytest.mark.parametrize("completion", ["iterations", "epochs", "early_stop"])
+def test_terminal_reports_bypass_batch_intervals(
+    metric_batches: list[list[Metric]],
+    completion: str,
+) -> None:
+    callback = AzureMlflowCallback(upload_interval=5000)
+    trainer = _DummyTrainer()
+    callback.set_trainer(trainer)
+    callback.run = SimpleNamespace(info=SimpleNamespace(run_id="callback-run"))
+    callback.on_train_end(500, {"loss": 1.0})
+    if completion == "early_stop":
+        trainer.stop_training = True
+    else:
+        trainer.PROGRESS_UNITS = completion
+        setattr(trainer, completion, 750)
+    callback.on_train_end(750, {"loss": 0.5})
+    callback.on_validation_end(750, {"acc": 0.9})
+    callback.on_test_end(750, {"acc": 0.8})
+    assert [[point.step for point in batch] for batch in metric_batches] == [
+        [500, 750],
+        [750],
+        [750],
+    ]
+
+
+def test_unphased_metrics_bypass_intervals_and_empty_reports_do_not_send(
+    metric_batches: list[list[Metric]],
+    monkeypatch: MonkeyPatch,
+) -> None:
+    immediate: list[tuple[dict[str, float], int]] = []
+    monkeypatch.setattr(
+        mlflow, "log_metrics", lambda metrics, step: immediate.append((metrics, step))
+    )
+    callback = AzureMlflowCallback(upload_interval=5000)
+    callback.set_trainer(_DummyTrainer())
+    callback.run = SimpleNamespace(info=SimpleNamespace(run_id="callback-run"))
+    callback.on_train_end(500, {"loss": 0.5})
+    for payload in (
+        None,
+        {},
+        {"invalid": float("nan"), "flag": True, "tensor": torch.tensor([1, 2])},
+    ):
+        callback.on_train_end(5000, payload)
+    callback._log_metrics(600, {"final/best/validation/acc": 0.9})
+    assert immediate == [({"final/best/validation/acc": 0.9}, 600)]
+    assert not metric_batches
+    callback.on_training_end()
+    assert [point.step for point in metric_batches[0]] == [500]
+
+
+def test_non_main_process_and_missing_run_do_not_buffer_or_send(
+    metric_batches: list[list[Metric]],
+    monkeypatch: MonkeyPatch,
+) -> None:
+    callback = AzureMlflowCallback(upload_interval=1000)
+    callback.set_trainer(_DummyTrainer())
+    callback.on_train_end(1000, {"loss": 1.0})
+    callback.run = SimpleNamespace(info=SimpleNamespace(run_id="callback-run"))
+    monkeypatch.setattr(callback, "is_main_process", lambda: False)
+    callback.on_train_end(1000, {"loss": 1.0})
+    callback.on_training_end()
+    callback.on_training_finalized()
+    assert not callback._pending_metrics
+    assert not metric_batches
+
+
+def test_failed_batch_retains_only_unacknowledged_chunks(
+    metric_batches: list[list[Metric]],
+    monkeypatch: MonkeyPatch,
+) -> None:
+    attempts = 0
+
+    def log_batch(run_id: str, metrics: list[Metric], synchronous: bool) -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 2:
+            raise RuntimeError("Temporary upload failure")
+        assert synchronous
+        metric_batches.append(list(metrics))
+
+    monkeypatch.setattr(
+        mlflow.tracking,
+        "MlflowClient",
+        lambda **kwargs: SimpleNamespace(log_batch=log_batch),
+    )
+    callback = AzureMlflowCallback(upload_interval=2501)
+    callback.set_trainer(_DummyTrainer())
+    callback.run = SimpleNamespace(info=SimpleNamespace(run_id="callback-run"))
+    for step in range(1, 2502):
+        callback.on_train_end(step, {"loss": step})
+    assert [len(batch) for batch in metric_batches] == [1000]
+    assert len(callback._pending_metrics["train"]) == 1501
+    assert callback._pending_metrics["train"][0].step == 1001
+    assert "train" not in callback._last_upload_step
+    callback.on_train_end(2502, {"loss": 2502})
+    assert [len(batch) for batch in metric_batches] == [1000, 1000, 502]
+    assert [point.step for batch in metric_batches for point in batch] == list(
+        range(1, 2503)
+    )
+    assert not callback._pending_metrics
+
+
+@pytest.mark.parametrize("status", ["completed", "failed", "interrupted"])
+@pytest.mark.parametrize("owns_run", [True, False])
+def test_teardown_flushes_every_split_before_closing_only_owned_runs(
+    metric_batches: list[list[Metric]],
+    monkeypatch: MonkeyPatch,
+    status: str,
+    owns_run: bool,
+) -> None:
+    ended: list[str] = []
+    monkeypatch.setattr(mlflow, "end_run", lambda status: ended.append(status))
+    callback = AzureMlflowCallback(upload_interval=5000)
+    callback.set_trainer(_DummyTrainer())
+    callback.run = SimpleNamespace(info=SimpleNamespace(run_id="callback-run"))
+    callback._owns_run = owns_run
+    monkeypatch.setattr(callback, "_log_default_artifacts", lambda: None)
+    callback.on_train_end(500, {"loss": 1.0})
+    callback.on_validation_end(700, {"loss": 0.5})
+    callback.on_test_end(900, {"loss": 0.25})
+    callback.on_training_end({"status": status})
+    assert len(metric_batches) == 3
+    assert [batch[0].step for batch in metric_batches] == [500, 700, 900]
+    assert ended == []
+    assert callback.run is not None
+    callback.on_training_finalized({"status": status})
+    assert len(metric_batches) == 3
+    expected = {"completed": "FINISHED", "failed": "FAILED", "interrupted": "KILLED"}[
+        status
+    ]
+    assert ended == ([expected] if owns_run else [])
+    assert callback.run is None
+
+
+def test_failed_final_upload_keeps_the_run_and_buffer_for_retry(
+    metric_batches: list[list[Metric]],
+    monkeypatch: MonkeyPatch,
+) -> None:
+    def fail_batch(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("Upload unavailable")
+
+    client = mlflow.tracking.MlflowClient()
+    monkeypatch.setattr(mlflow.tracking, "MlflowClient", lambda **kwargs: client)
+    working_log_batch = client.log_batch
+    client.log_batch = fail_batch
+    ended: list[str] = []
+    monkeypatch.setattr(mlflow, "end_run", lambda status: ended.append(status))
+    callback = AzureMlflowCallback(upload_interval=5000)
+    callback.set_trainer(_DummyTrainer())
+    callback.run = SimpleNamespace(info=SimpleNamespace(run_id="callback-run"))
+    callback._owns_run = True
+    monkeypatch.setattr(callback, "_log_default_artifacts", lambda: None)
+    callback.on_train_end(500, {"loss": 1.0})
+    callback.on_training_end({"status": "failed"})
+    callback.on_training_finalized({"status": "failed"})
+    assert callback.run is not None
+    assert callback._owns_run
+    assert callback._pending_metrics["train"][0].step == 500
+    assert not ended
+    client.log_batch = working_log_batch
+    callback.on_training_finalized({"status": "failed"})
+    assert [point.step for point in metric_batches[0]] == [500]
+    assert ended == ["FAILED"]
+    assert callback.run is None
+    assert not callback._pending_metrics
+
+
+def test_new_run_resets_the_upload_schedule(
+    metric_batches: list[list[Metric]],
+    monkeypatch: MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("MLFLOW_RUN_ID", raising=False)
+    monkeypatch.delenv("AZUREML_RUN_ID", raising=False)
+    monkeypatch.setattr(mlflow, "set_tracking_uri", lambda *_: None)
+    monkeypatch.setattr(mlflow, "set_experiment", lambda *_: None)
+    monkeypatch.setattr(
+        mlflow,
+        "start_run",
+        lambda **kwargs: SimpleNamespace(info=SimpleNamespace(run_id="callback-next")),
+    )
+    callback = AzureMlflowCallback(upload_interval=1000, log_config=False)
+    callback.set_trainer(_DummyTrainer())
+    callback._last_upload_step["train"] = 10000
+    callback.on_training_start()
+    callback.on_train_end(500, {"loss": 1.0})
+    assert not metric_batches
+    callback.on_train_end(1000, {"loss": 0.5})
+    assert [point.step for point in metric_batches[0]] == [500, 1000]
+
+
+def test_batch_uploads_preserve_history_in_a_local_mlflow_store(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Exercise the real MLflow batch API without any Azure or network calls."""
+    monkeypatch.delenv("MLFLOW_RUN_ID", raising=False)
+    monkeypatch.delenv("AZUREML_RUN_ID", raising=False)
+    previous_uri = mlflow.get_tracking_uri()
+    trainer = _DummyTrainer()
+    trainer.config["tracking"] = {"uri": tmp_path.as_uri()}
+    callback = AzureMlflowCallback(upload_interval=5000, log_config=False)
+    callback.set_trainer(trainer)
+    monkeypatch.setattr(callback, "_log_default_artifacts", lambda: None)
+    try:
+        callback.on_training_start()
+        run_id = callback.run.info.run_id
+        client = mlflow.tracking.MlflowClient(tracking_uri=tmp_path.as_uri())
+        for step in range(500, 5000, 500):
+            callback.on_train_end(step, {"loss": step / 10000})
+        assert client.get_metric_history(run_id, "train/loss") == []
+        callback.on_train_end(5000, {"loss": 0.5})
+        points = sorted(
+            client.get_metric_history(run_id, "train/loss"),
+            key=lambda point: point.step,
+        )
+        assert [(point.step, point.value) for point in points] == [
+            (step, step / 10000) for step in range(500, 5001, 500)
+        ]
+        assert all(point.timestamp > 0 for point in points)
+        callback.on_train_end(5500, {"loss": 0.55})
+        # Finalization must also flush if the earlier training-end hook was skipped.
+        callback.on_training_finalized({"status": "completed"})
+        points = client.get_metric_history(run_id, "train/loss")
+        assert sorted(point.step for point in points) == list(range(500, 5501, 500))
+        assert client.get_run(run_id).info.status == "FINISHED"
+    finally:
+        if callback.run is not None and callback._owns_run:
+            mlflow.end_run(status="FAILED")
+        mlflow.set_tracking_uri(previous_uri)
 
 
 def test_azure_mlflow_callback_uploads_full_outputs_run_dir_for_local_runs(

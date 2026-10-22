@@ -5,18 +5,17 @@ Public Azure integration layer for `deep-learning-core`.
 `deep-learning-azure` adds Azure ML execution, Azure storage helpers, and
 Azure-oriented dataset wrappers on top of `deep-learning-core`.
 
-Current release: `deep-learning-azure==0.0.29`.
+Current release: `deep-learning-azure==0.0.30`.
 Requires `deep-learning-core>=0.1.12,<0.2`.
 
-## What's New in 0.0.29?
+## What's New in 0.0.30?
 
-- initial indexed tar staging downloads files concurrently, with four transfers
-  by default and a configurable `azure.download.max_concurrent_files` limit
-- staging processes sharing cache state and the same limit share that budget,
-  including multiple GPU ranks on one machine
-- source order, full-selection reservations, cache reuse, and atomic file
-  promotion are preserved; errors and interrupts drain active transfers before
-  releasing reservations
+- Azure MLflow metric uploads support `upload_interval` as an integer for all
+  splits or a mapping with separate `train`, `validation`, and `test` intervals
+- batching preserves every reported metric's value, step, and timestamp without
+  requesting new metric computations; the default still uploads every report
+- terminal reports and teardown flush buffered metrics; failed chunks remain
+  buffered for retry, and finalization keeps the run open if records remain
 
 Previous versions are recorded in the [release history](RELEASES.md).
 
@@ -117,6 +116,51 @@ Use `executor.parent_job_name` when child Azure jobs should nest under an
 existing Azure ML parent job; keep `tracking.parent_run_id` for MLflow nesting.
 Azure-owned MLflow runs close as `FINISHED`, `FAILED`, or `KILLED` according to
 the trainer's completed, failed, or interrupted terminal status.
+
+## Azure MLflow Metric Uploads
+
+The `azure_mlflow` callback supports `upload_interval`. An integer sets the
+interval for all splits; a mapping configures
+`train`, `validation`, and `test` separately:
+
+```yaml
+callbacks:
+  azure_mlflow:
+    upload_interval:
+      train: 5000
+      validation: 1
+      test: 1
+```
+
+Use `upload_interval: 5000` for the same interval on every split. Values must
+be positive integers, and omitted mapping entries default to `1`. The default
+`1` uploads every emitted report, including a baseline at step zero.
+
+Intervals count the trainer's reported steps: optimizer iterations for an
+iteration trainer, or epochs for an epoch trainer. The callback never asks a
+metric manager to compute again. If the trainer reports every 500 steps,
+an interval of 5000 buffers reports at 500, 1000, ..., 5000 and uploads all ten
+together. An interval of 100 sends nothing at steps 100–400 because there are
+no reports yet; the report at 500 is uploaded when it arrives. With reports
+every 20 steps and an interval of 5000, all 250 reports are retained.
+
+Each metric retains its name, value, original report step, and timestamp
+recorded when the callback receives it. Reports are not averaged or replaced.
+The first batch waits until its interval is reached and a report is available.
+After a successful upload, the next batch is eligible once another interval
+has elapsed; irregular reporting sends at the first available report after
+that gap. Empty intervals make no upload requests. General training statistics
+share the training interval, and additional payloads from an eligible step can
+upload immediately. Large batches are split at MLflow's request limit.
+
+Terminal reports bypass the interval, and training-end/finalization hooks
+flush all remaining splits at their original steps. Only the main process
+uploads. Failed chunks remain buffered for another attempt; acknowledged
+chunks are removed. If the final flush fails, the callback logs an error and
+retains its run reference and buffered records so finalization can be retried
+without closing the run prematurely. Buffers live in memory until acknowledged.
+
+## Azure Job Outputs And Analysis
 
 Azure submissions automatically rewrite the default local `runtime.output_dir`
 from `artifacts` to `outputs/artifacts` inside the remote job. That keeps

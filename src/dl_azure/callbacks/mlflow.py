@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import math
 import os
+import time
 from pathlib import Path
 from typing import Any
 
 import mlflow
+from mlflow.entities import Metric
+from mlflow.utils.validation import MAX_METRICS_PER_BATCH
 import torch
 
 from dl_core.core.base_callback import Callback
@@ -119,6 +122,13 @@ class AzureMlflowCallback(Callback):
             "Log the flattened trainer config as Azure MLflow params.",
             default=True,
         ),
+        config_field(
+            "upload_interval",
+            "int | dict[str, int]",
+            "Reported-step interval for batched metric uploads for train, validation, and test. "
+            "An integer applies to every split; missing mapping entries default to 1.",
+            default=1,
+        ),
     ]
 
     def __init__(
@@ -129,8 +139,24 @@ class AzureMlflowCallback(Callback):
         parent_run_id: str | None = None,
         run_id_file: str | None = None,
         log_config: bool = True,
+        upload_interval: int | dict[str, int] = 1,
         **kwargs: Any,
     ) -> None:
+        intervals = {"train": 1, "validation": 1, "test": 1}
+        if isinstance(upload_interval, dict):
+            if any(split not in intervals for split in upload_interval):
+                raise ValueError(
+                    "upload_interval only accepts train, validation, and test keys"
+                )
+            intervals.update(upload_interval)
+        elif type(upload_interval) is int:
+            intervals = dict.fromkeys(intervals, upload_interval)
+        else:
+            raise ValueError("upload_interval must be an integer or a split mapping")
+        if any(
+            type(interval) is not int or interval < 1 for interval in intervals.values()
+        ):
+            raise ValueError("upload_interval values must be positive integers")
         super().__init__(
             experiment_name=experiment_name,
             run_name=run_name,
@@ -138,6 +164,7 @@ class AzureMlflowCallback(Callback):
             parent_run_id=parent_run_id,
             run_id_file=run_id_file,
             log_config=log_config,
+            upload_interval=upload_interval,
             **kwargs,
         )
         self.experiment_name = experiment_name
@@ -146,6 +173,9 @@ class AzureMlflowCallback(Callback):
         self.parent_run_id = parent_run_id
         self.run_id_file = run_id_file
         self.log_config = log_config
+        self.upload_interval = intervals
+        self._last_upload_step: dict[str, int] = {}
+        self._pending_metrics: dict[str, list[Metric]] = {}
         self.run: Any | None = None
         self._owns_run = False
 
@@ -293,6 +323,8 @@ class AzureMlflowCallback(Callback):
         if self.run is not None:
             return
 
+        self._last_upload_step.clear()
+        self._pending_metrics.clear()
         tracking_uri = self._resolve_tracking_uri()
         if not tracking_uri:
             raise RuntimeError("Azure MLflow callback requires tracking.uri")
@@ -340,7 +372,7 @@ class AzureMlflowCallback(Callback):
     def on_epoch_end(self, epoch: int, logs: dict[str, Any] | None = None) -> None:
         """Log non-phase epoch metrics to Azure MLflow."""
         super().on_epoch_end(epoch, logs)
-        self._log_metrics(epoch, logs, phase=None)
+        self._log_metrics(epoch, logs, upload_split="train")
 
     def on_train_end(self, epoch: int, logs: dict[str, Any] | None = None) -> None:
         """Log train metrics to Azure MLflow."""
@@ -367,6 +399,7 @@ class AzureMlflowCallback(Callback):
         logs: dict[str, Any] | None,
         *,
         phase: str | None = None,
+        upload_split: str | None = None,
     ) -> None:
         """Log scalar metrics to Azure MLflow with consistent step numbering."""
         if not self.is_main_process():
@@ -382,11 +415,33 @@ class AzureMlflowCallback(Callback):
                 if not key.startswith(("train/", "validation/", "test/"))
             }
         else:
-            scalars = {
-                f"{phase}/{key}": value
-                for key, value in scalars.items()
-            }
+            scalars = {f"{phase}/{key}": value for key, value in scalars.items()}
         if not scalars:
+            return
+
+        split = upload_split or phase
+        if split in self.upload_interval:
+            timestamp = int(time.time() * 1000)
+            self._pending_metrics.setdefault(split, []).extend(
+                Metric(key, value, timestamp, epoch) for key, value in scalars.items()
+            )
+            last_step = self._last_upload_step.get(split)
+            total_steps = getattr(
+                self.trainer, getattr(self.trainer, "PROGRESS_UNITS", "epochs"), None
+            )
+            final_report = bool(getattr(self.trainer, "stop_training", False)) or (
+                isinstance(total_steps, int) and epoch >= total_steps
+            )
+            # Train and general metrics arrive separately at the same step.
+            # Both must pass when that reporting step is eligible.
+            if (
+                final_report
+                or self.upload_interval[split] == 1
+                or epoch == last_step
+                or epoch - (last_step if last_step is not None else 0)
+                >= self.upload_interval[split]
+            ):
+                self._flush_pending_metrics(split)
             return
 
         try:
@@ -394,9 +449,37 @@ class AzureMlflowCallback(Callback):
         except Exception as exc:
             self.logger.warning(f"Failed to log Azure MLflow metrics: {exc}")
 
+    def _flush_pending_metrics(self, split: str | None = None) -> None:
+        """Upload recorded points in batches, removing only acknowledged chunks."""
+        if not self.is_main_process() or self.run is None:
+            return
+        client = None
+        for name in [split] if split is not None else list(self._pending_metrics):
+            pending = self._pending_metrics.get(name)
+            if not pending:
+                continue
+            step = max(metric.step for metric in pending)
+            try:
+                if client is None:
+                    client = mlflow.tracking.MlflowClient(
+                        tracking_uri=self._resolve_tracking_uri()
+                    )
+                while pending:
+                    batch = pending[:MAX_METRICS_PER_BATCH]
+                    client.log_batch(
+                        self.run.info.run_id, metrics=batch, synchronous=True
+                    )
+                    del pending[: len(batch)]
+            except Exception as exc:
+                self.logger.warning(f"Failed to log Azure MLflow metrics: {exc}")
+            else:
+                self._last_upload_step[name] = step
+                del self._pending_metrics[name]
+
     def on_training_end(self, logs: dict[str, Any] | None = None) -> None:
-        """Keep the MLflow run open until trainer artifacts are finalized."""
+        """Flush pending metrics, keeping the run open until artifacts are finalized."""
         super().on_training_end(logs)
+        self._flush_pending_metrics()
 
     def on_training_finalized(self, logs: dict[str, Any] | None = None) -> None:
         """Upload finalized artifacts and close an owned Azure MLflow run."""
@@ -406,6 +489,13 @@ class AzureMlflowCallback(Callback):
         if self.run is None:
             return
 
+        self._flush_pending_metrics()
+        if self._pending_metrics:
+            self.logger.error(
+                "Azure MLflow metrics remain buffered after final upload failure; "
+                "keeping the callback attached to its run for a retry."
+            )
+            return
         self._log_default_artifacts()
         run_status = (logs or {}).get("status", "completed")
         mlflow_status = {
@@ -419,3 +509,4 @@ class AzureMlflowCallback(Callback):
         finally:
             self.run = None
             self._owns_run = False
+            self._last_upload_step.clear()
