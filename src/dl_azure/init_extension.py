@@ -40,31 +40,17 @@ def _azure_config_template() -> str:
 """
 
 
-def _azure_executor_preset() -> str:
-    """Render a discoverable Azure executor preset block."""
-    return """
-
-executors:
-  azure:
-    executor.name: azure
-    executor.compute_target: "<compute-target>"
-    executor.environment_name: "<environment-name>"
-    executor.environment_version: "latest"
-    executor.datastore_name: "<datastore-name-or-null>"
-    executor.process_count_per_node: 1
-    executor.retry_limit: 0
-    executor.dont_wait_for_completion: false
-    executor.azure_config_path: "azure-config.json"
-"""
-
-
-def _azure_mlflow_callback_block() -> str:
-    """Render the scaffold callback block for Azure MLflow logging."""
-    return """
-  azure_mlflow:
-    run_name: null
-    log_config: true
-"""
+_AZURE_EXECUTOR_PRESET = {
+    "executor.name": "azure",
+    "executor.compute_target": "<compute-target>",
+    "executor.environment_name": "<environment-name>",
+    "executor.environment_version": "latest",
+    "executor.datastore_name": "<datastore-name-or-null>",
+    "executor.process_count_per_node": 1,
+    "executor.retry_limit": 0,
+    "executor.dont_wait_for_completion": False,
+    "executor.azure_config_path": "azure-config.json",
+}
 
 
 def _append_azure_agents_note(agents_md: str) -> str:
@@ -79,38 +65,6 @@ def _append_azure_agents_note(agents_md: str) -> str:
     if "## Azure Notes" in agents_md:
         return agents_md
     return agents_md.rstrip() + note
-
-
-def _append_gitignore_patterns(
-    context: ScaffoldContext,
-    *patterns: str,
-) -> None:
-    """Append Azure runtime outputs to the generated project gitignore."""
-    relative = Path(".gitignore")
-    content = context.files.get(relative, "")
-    existing_lines = set(content.splitlines())
-    missing = [pattern for pattern in patterns if pattern not in existing_lines]
-    if not missing:
-        return
-    prefix = content.rstrip()
-    suffix = "\n".join(missing)
-    context.set_file(relative, f"{prefix}\n{suffix}\n" if prefix else f"{suffix}\n")
-
-
-def _inject_azure_tracking_fields(content: str) -> str:
-    """Set the Azure sweep backend without silently duplicating it."""
-    marker = "tracking:\n"
-    if content.count(marker) != 1:
-        raise ValueError("Expected one tracking block in configs/base_sweep.yaml")
-    tracking = (yaml.safe_load(content) or {}).get("tracking")
-    if not isinstance(tracking, dict):
-        raise ValueError("Expected a mapping at tracking in configs/base_sweep.yaml")
-    backend = tracking.get("backend")
-    if backend == "azure_mlflow":
-        return content
-    if backend is not None:
-        raise ValueError("Sweep tracking backend is already configured")
-    return content.replace(marker, f"{marker}  backend: azure_mlflow\n", 1)
 
 
 def _merged_azure_config(target_dir: Path) -> str:
@@ -155,6 +109,8 @@ def _azure_dataset_template(
     class_stem: str,
 ) -> str:
     """Render the scaffolded Azure dataset wrappers."""
+    from dl_core.init_experiment import CLASSIFICATION_DATASET_CONTRACT
+
     compute_registration_names = [dataset_name, f"{dataset_name}_compute_azure"]
     streaming_registration_name = f"{dataset_name}_streaming_azure"
     compute_class_name = f"{class_stem}AzureComputeWrapper"
@@ -179,6 +135,7 @@ from typing import Any
 import torch
 
 from dl_azure.datasets import AzureComputeWrapper, AzureStreamingWrapper
+from dl_core.contracts import ClassLabelSpec, ConfigDim, ImageSpec, StringSpec
 from dl_core.core import register_dataset
 
 
@@ -251,6 +208,8 @@ def _transform_image_record(
 class {compute_class_name}(AzureComputeWrapper):
     """Project-specific Azure ML mounted dataset wrapper."""
 
+{CLASSIFICATION_DATASET_CONTRACT}
+
     def __init__(self, config: dict[str, Any], **kwargs: Any) -> None:
         config.setdefault("input_name", "dataset_path")
         config.setdefault("scan_prefix", "data/")
@@ -271,6 +230,8 @@ class {compute_class_name}(AzureComputeWrapper):
 @register_dataset("{streaming_registration_name}")
 class {streaming_class_name}(AzureStreamingWrapper):
     """Project-specific Azure blob streaming dataset wrapper."""
+
+{CLASSIFICATION_DATASET_CONTRACT}
 
     def __init__(self, config: dict[str, Any], **kwargs: Any) -> None:
         config.setdefault("scan_prefix", "data/")
@@ -330,7 +291,7 @@ class AzureInitExtension(InitExtension):
     def apply(self, context: ScaffoldContext) -> None:
         """Apply Azure-specific scaffold mutations."""
         context.add_dependency("deep-learning-azure")
-        _append_gitignore_patterns(context, "outputs/", "azure_logs/", "*.log")
+        context.add_gitignore_patterns("outputs/", "azure_logs/", "*.log")
         context.append_bootstrap_import("import dl_azure  # noqa: F401")
         context.append_readme_note(
             "Azure support is enabled. Fill in `azure-config.json` and the "
@@ -346,57 +307,23 @@ class AzureInitExtension(InitExtension):
             _append_azure_agents_note(context.get_file("AGENTS.md")),
         )
         if getattr(context, "tracking_backend", None) in {None, "azure_mlflow"}:
-            base_path = Path("configs") / "base.yaml"
-            if "  azure_mlflow:\n" not in context.get_file(base_path):
-                if "  metric_logger:\n    log_frequency: 1\n" not in context.get_file(base_path):
-                    raise ValueError("Azure callback anchor not found in configs/base.yaml")
-                context.replace_in_file(
-                    base_path,
-                    "  metric_logger:\n    log_frequency: 1\n",
-                    "  metric_logger:\n    log_frequency: 1\n"
-                    f"{_azure_mlflow_callback_block()}",
-                )
-            context.replace_in_file(
-                Path("configs") / "base_sweep.yaml",
-                context.get_file(Path("configs") / "base_sweep.yaml"),
-                _inject_azure_tracking_fields(
-                    context.get_file(Path("configs") / "base_sweep.yaml")
-                ),
+            context.set_tracking("azure_mlflow")
+            context.add_callback(
+                "azure_mlflow", "azure_mlflow", run_name=None, log_config=True
             )
         sweep_path = Path("experiments") / "lr_sweep.yaml"
-        sweep_content = context.get_file(sweep_path)
-        if "executors: preset:executors.azure" not in sweep_content:
-            if "executors: preset:executors.local" not in sweep_content:
-                raise ValueError(
-                    "Azure executor anchor not found in experiments/lr_sweep.yaml"
-                )
-            context.replace_in_file(
-                sweep_path,
-                "executors: preset:executors.local",
-                "executors: preset:executors.azure",
+        sweep = yaml.safe_load(context.get_file(sweep_path)) or {}
+        fixed = sweep.get("fixed", {}) if isinstance(sweep, dict) else None
+        if not isinstance(fixed, dict):
+            raise ValueError("experiments/lr_sweep.yaml fixed must be a mapping")
+        if fixed.get("executors") == "preset:executors.local":
+            context.merge_config(
+                sweep_path, {"fixed": {"executors": "preset:executors.azure"}},
+                overwrite=True,
             )
-        presets_path = Path("configs") / "presets.yaml"
-        presets_content = context.get_file(presets_path)
-        presets = yaml.safe_load(presets_content) or {}
-        if not isinstance(presets, dict):
-            raise ValueError("configs/presets.yaml must contain a mapping")
-        executors = presets.get("executors", {})
-        if not isinstance(executors, dict):
-            raise ValueError("configs/presets.yaml executors must be a mapping")
-        if "azure" not in executors:
-            azure_preset = _azure_executor_preset()
-            if "executors:\n" in presets_content:
-                azure_preset = azure_preset.split("executors:\n", 1)[1]
-                context.replace_in_file(
-                    presets_path,
-                    "executors:\n",
-                    f"executors:\n{azure_preset}",
-                )
-            else:
-                context.set_file(
-                    presets_path,
-                    f"{presets_content.rstrip()}{azure_preset}",
-                )
+        context.merge_config(
+            "configs/presets.yaml", {"executors": {"azure": _AZURE_EXECUTOR_PRESET}}
+        )
         context.set_file(
             "azure-config.json",
             _merged_azure_config(context.target_dir),

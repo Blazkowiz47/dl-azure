@@ -284,9 +284,10 @@ def test_resolve_submission_command_rejects_unknown_placeholders() -> None:
 
 
 def test_execute_run_promotes_default_output_dir_to_azure_outputs(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Azure runs should write default artifacts into the managed outputs tree."""
+    monkeypatch.chdir(tmp_path)
     config_path = tmp_path / "run.yaml"
     config_path.write_text(
         yaml.safe_dump(
@@ -307,10 +308,110 @@ def test_execute_run_promotes_default_output_dir_to_azure_outputs(
         dry_run=True,
     )
 
-    executor.execute_run(0, config_path)
-
-    saved_config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    original = config_path.read_bytes()
+    result = executor.execute_run(0, config_path)
+    assert config_path.read_bytes() == original
+    launch = Path(result["launch_config_path"])
+    assert yaml.safe_load(launch.with_name("config.yaml").read_text()) == yaml.safe_load(original)
+    saved_config = yaml.safe_load(launch.read_text(encoding="utf-8"))
     assert saved_config["runtime"]["output_dir"] == "outputs/artifacts"
+    assert json.loads(launch.with_name("config_sources.json").read_text())[
+        "runtime.output_dir"
+    ]["source"] == "azure"
+
+
+@pytest.mark.parametrize("settings", [
+    {"compute_target": "${runtime.world_size}"},
+    {"environment_name": "${runtime.total_iterations}"},
+    {"process_count_per_node": True},
+    {"process_count_per_node": 2},
+])
+def test_invalid_resources_rejected_before_submission(settings: dict) -> None:
+    with pytest.raises(ValueError, match="executor"):
+        AzureComputeExecutor.validate_resources({
+            "executor": {"compute_target": "gpu", **settings},
+            "accelerator": {"type": "cpu"},
+        })
+
+
+def test_unshippable_launch_config_is_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project = tmp_path / "code"
+    project.mkdir()
+    monkeypatch.chdir(project)
+    executor = AzureComputeExecutor(
+        {"executor": {"compute_target": "cpu"}}, "demo", "sweep", dry_run=True
+    )
+    path = tmp_path / "run.yaml"
+    path.write_text("accelerator: cpu\nruntime: {name: test}\nlabel: '${runtime.name}'\n")
+    with pytest.raises(ValueError, match="code root"):
+        executor.execute_run(0, path)
+    executor.update_amlignore("demo.yaml")
+    path = path.rename(project / "run.yaml")
+    executor._single_run_name = "override"
+    result = executor.execute_run(0, path)
+    assert yaml.safe_load(Path(result["launch_config_path"]).read_text())["label"] == "override"
+    for excluded in ("artifacts/", "outputs/"):
+        hidden = project / excluded / "run.yaml"
+        hidden.parent.mkdir()
+        hidden.write_bytes(path.read_bytes())
+        with pytest.raises(ValueError, match="excludes Azure launch input"):
+            executor.execute_run(0, hidden)
+    (project / ".amlignore").write_text("**/config_sources.json\n")
+    with pytest.raises(ValueError, match="excludes Azure launch input"):
+        executor.execute_run(0, path)
+
+
+def test_frozen_child_dispatch_is_static_and_isolated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    config_path = tmp_path / "run.yaml"
+    original = (
+        "runtime: {name: first}\n"
+        "dataset: {name: never_construct}\n"
+        "accelerator: {type: multi_gpu, devices: [0, 1]}\n"
+        "executor: {compute_target: child, environment_name: v2, process_count_per_node: 2}\n"
+    )
+    config_path.write_text(original)
+    config_path.with_suffix(".sources.json").write_text(json.dumps({
+        "executor.compute_target": {"source": "grid"}
+    }))
+    executor = AzureComputeExecutor(
+        {"executor": {"compute_target": "parent", "dont_wait_for_completion": True}},
+        "demo", "sweep",
+    )
+    jobs = []
+    monkeypatch.setattr("dl_azure.executors.azure_compute.command", lambda **kwargs: kwargs)
+    executor.ml_client = SimpleNamespace(jobs=SimpleNamespace(
+        create_or_update=lambda job: jobs.append(job) or SimpleNamespace(name="job", id="1")
+    ))
+    for _ in range(2):
+        result = executor.execute_run(0, config_path)
+        launch = Path(result["launch_config_path"])
+        assert jobs[-1]["environment_variables"]["DL_CORE_ATTEMPT_ID"] == launch.parent.name
+        assert jobs[-1]["environment_variables"]["DL_CORE_AUTO_ATTEMPT_ID"] == launch.parent.name
+        assert "attempt_id" not in yaml.safe_load(launch.read_text())["runtime"]
+        assert launch.parent.name not in launch.read_text()
+        assert launch.relative_to(tmp_path).as_posix() in jobs[-1]["command"]
+        assert "--nproc_per_node=2" in jobs[-1]["command"]
+        assert jobs[-1]["compute"] == "child" and jobs[-1]["environment"] == "v2@latest"
+        assert json.loads(launch.with_name("config_sources.json").read_text())[
+            "executor.compute_target"
+        ]["source"] == "grid"
+    assert jobs[0]["command"] != jobs[1]["command"]
+    assert jobs[0]["environment_variables"] != jobs[1]["environment_variables"]
+    assert executor.env_vars == {}
+    assert executor.compute_target == "parent"
+    assert config_path.read_text() == original
+    config_path.write_text("executor: {compute_target: '${runtime.world_size}'}\n")
+    with pytest.raises(ValueError, match="executor.compute_target"):
+        executor.execute_run(0, config_path)
+    config_path.write_text("dataset: {azure: {sas_token: literal}}\n")
+    with pytest.raises(ValueError, match="credentials"):
+        executor.execute_run(0, config_path)
+    assert len(jobs) == 2
 
 
 @pytest.mark.parametrize(
@@ -332,6 +433,7 @@ def test_execute_run_classifies_azure_status_without_false_completion(
     expected: str,
 ) -> None:
     """Submission and interrupted log streaming are not completed runs."""
+    monkeypatch.chdir(tmp_path)
     config_path = tmp_path / "run.yaml"
     config_path.write_text(
         yaml.safe_dump({"accelerator": {"type": "cpu"}}), encoding="utf-8"
@@ -342,7 +444,7 @@ def test_execute_run_classifies_azure_status_without_false_completion(
         sweep_id="sweep-1",
         compute_target="gpu-cluster",
     )
-    executor.env_vars = {"AZURE_SAS_TOKEN": "secret"}
+    executor.env_vars = {"AZURE_SAS_TOKEN": "secret", "DL_CORE_ATTEMPT_ID": "explicit"}
     executor.generate_run_name = lambda config, index: "demo-run"
     executor._resolve_submission_command = lambda *args, **kwargs: "python train.py"
     submitted_kwargs: dict[str, Any] = {}
@@ -372,14 +474,21 @@ def test_execute_run_classifies_azure_status_without_false_completion(
 
     result = executor.execute_run(0, config_path)
 
-    assert submitted_kwargs["environment_variables"] == executor.env_vars
+    assert submitted_kwargs["environment_variables"] == {
+        **executor.env_vars,
+        "DL_CORE_AUTO_ATTEMPT_ID": Path(result["launch_config_path"]).parent.name,
+    }
+    assert "DL_CORE_AUTO_ATTEMPT_ID" not in executor.env_vars
+    assert submitted_kwargs["environment_variables"] is not executor.env_vars
+    assert submitted_kwargs["environment_variables"]["DL_CORE_ATTEMPT_ID"] == "explicit"
     assert result[expected] is True
     assert sum(bool(result[key]) for key in ("success", "failed", "unknown", "submitted")) == 1
     assert status_checks == ([] if dont_wait else ["job-1"])
 
 
-def test_execute_run_uses_prepared_sweep_name(tmp_path: Path) -> None:
+def test_execute_run_uses_prepared_sweep_name(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Azure tracking must use the same name as the saved run config."""
+    monkeypatch.chdir(tmp_path)
     config_path = tmp_path / "run.yaml"
     config_path.write_text(
         "runtime:\n  name: lr_0.00101_seed_7\n", encoding="utf-8"
@@ -398,7 +507,7 @@ def test_execute_run_uses_prepared_sweep_name(tmp_path: Path) -> None:
     result = executor.execute_run(0, config_path)
 
     assert result["tracking_run_name"] == "lr_0.00101_seed_7"
-    saved_config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    saved_config = yaml.safe_load(Path(result["launch_config_path"]).read_text())
     assert saved_config["tracking"]["run_name"] == "lr_0.00101_seed_7"
 
 

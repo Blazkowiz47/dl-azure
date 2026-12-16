@@ -5,8 +5,9 @@ from __future__ import annotations
 import math
 import os
 import time
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, TYPE_CHECKING
 
 import mlflow
 from mlflow.entities import Metric
@@ -16,6 +17,9 @@ import torch
 from dl_core.core.base_callback import Callback
 from dl_core.core.config_metadata import config_field
 from dl_core.core.registry import register_callback
+
+if TYPE_CHECKING:
+    from dl_core.execution.monitoring import MetricResult
 
 
 def _to_json_safe(value: Any) -> Any:
@@ -176,6 +180,7 @@ class AzureMlflowCallback(Callback):
         self.upload_interval = intervals
         self._last_upload_step: dict[str, int] = {}
         self._pending_metrics: dict[str, list[Metric]] = {}
+        self._evaluations: dict[str, set[str | int]] = {}
         self.run: Any | None = None
         self._owns_run = False
 
@@ -265,15 +270,22 @@ class AzureMlflowCallback(Callback):
         if self._should_log_full_run_dir(artifact_manager):
             if not run_dir.exists():
                 return
-            try:
-                mlflow.log_artifacts(str(run_dir))
-            except Exception as exc:
-                self.logger.warning(
-                    f"Failed to upload Azure MLflow run directory {run_dir}: {exc}"
-                )
+            # Never recursively upload in-progress recovery generations.
+            # The Azure Blob store owns recovery publication and visibility.
+            for path in sorted(run_dir.rglob("*")):
+                relative = path.relative_to(run_dir)
+                if (
+                    path.is_symlink() or not path.is_file()
+                    or any(part.startswith("recovery_") for part in relative.parts)
+                    or path.name in {"latest.json", "previous.json", ".recovery.lock"}
+                ):
+                    continue
+                parent = relative.parent
+                self._log_artifact_if_exists(path, parent.as_posix() if parent.parts else None)
             return
 
-        self._log_artifact_if_exists(run_dir / "config.yaml", None)
+        for name in ("config.yaml", "launch_config.yaml", "resolved_config.yaml", "config_sources.json"):
+            self._log_artifact_if_exists(run_dir / name, None)
         self._log_artifact_if_exists(run_dir / "final" / "run_info.json", "final")
         self._log_artifact_if_exists(
             run_dir / "final" / "metrics" / "summary.json", "final/metrics"
@@ -325,6 +337,7 @@ class AzureMlflowCallback(Callback):
 
         self._last_upload_step.clear()
         self._pending_metrics.clear()
+        self._evaluations.clear()
         tracking_uri = self._resolve_tracking_uri()
         if not tracking_uri:
             raise RuntimeError("Azure MLflow callback requires tracking.uri")
@@ -369,6 +382,25 @@ class AzureMlflowCallback(Callback):
         if self.log_config:
             self._log_params()
 
+    def on_snapshot(
+        self,
+        split: str,
+        index: int,
+        evaluation_id: str | int,
+        results: Mapping[str, MetricResult],
+    ) -> None:
+        """Buffer finalized, split-prefixed results once per evaluation."""
+        if not self.is_main_process() or self.run is None:
+            return
+        seen = self._evaluations.setdefault(split, set())
+        if evaluation_id in seen:
+            return
+        seen.add(evaluation_id)
+        self._log_metrics(
+            index, {key: result.value for key, result in results.items()},
+            upload_split=split, finalized=True,
+        )
+
     def on_epoch_end(self, epoch: int, logs: dict[str, Any] | None = None) -> None:
         """Log non-phase epoch metrics to Azure MLflow."""
         super().on_epoch_end(epoch, logs)
@@ -400,22 +432,23 @@ class AzureMlflowCallback(Callback):
         *,
         phase: str | None = None,
         upload_split: str | None = None,
+        finalized: bool = False,
     ) -> None:
         """Log scalar metrics to Azure MLflow with consistent step numbering."""
         if not self.is_main_process():
             return
-        if self.run is None:
+        if self.run is None or phase in self._evaluations:
             return
 
         scalars = _extract_scalars(logs)
-        if phase is None:
+        if phase is not None:
+            scalars = {f"{phase}/{key}": value for key, value in scalars.items()}
+        elif not finalized:
             scalars = {
                 key: value
                 for key, value in scalars.items()
                 if not key.startswith(("train/", "validation/", "test/"))
             }
-        else:
-            scalars = {f"{phase}/{key}": value for key, value in scalars.items()}
         if not scalars:
             return
 

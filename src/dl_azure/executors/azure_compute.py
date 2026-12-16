@@ -4,14 +4,16 @@ import fcntl
 import json
 import os
 import re
+import shlex
 import time
-import yaml
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, Optional, List, Tuple
+from uuid import uuid4
 
 from azure.ai.ml import Input, MLClient, command
+from azure.ai.ml._utils._asset_utils import get_ignore_file
 from azure.ai.ml.constants import AssetTypes, InputOutputModes
 from azure.identity import DefaultAzureCredential
 from azure.storage.blob import (
@@ -108,6 +110,39 @@ class AzureComputeExecutor(BaseExecutor):
         ),
     ]
 
+    @staticmethod
+    def validate_resources(config: Dict[str, Any]) -> None:
+        """Check a resolved run before constructing clients or training components."""
+        resources = config["executor"]
+        for key in ("compute_target", "environment_name", "environment_version", "datastore_name"):
+            if key != "compute_target" and key not in resources:
+                continue
+            value = resources.get(key)
+            if value is None and key == "datastore_name":
+                continue
+            if not isinstance(value, str) or not value.strip() or "${" in value:
+                raise ValueError(f"executor.{key} must be a static nonempty string")
+        count = resources.get("process_count_per_node", 1)
+        if type(count) is not int or count < 1:
+            raise ValueError("executor.process_count_per_node must be a positive integer")
+        if resources.get("command") is not None and not isinstance(resources["command"], str):
+            raise TypeError("executor.command must be a string when provided.")
+        if "accelerator" in config and not (resources.get("command") or "").strip():
+            accelerator = config["accelerator"]
+            if isinstance(accelerator, str):
+                accelerator = {"type": accelerator}
+            if not isinstance(accelerator, dict):
+                raise ValueError("accelerator must be a type or a mapping")
+            devices = accelerator.get("devices", [0])
+            if accelerator.get("type") == "multi_gpu":
+                if not isinstance(devices, list) or not devices:
+                    raise ValueError("accelerator.devices must list the Azure worker devices")
+                workers = len(devices)
+            else:
+                workers = 1
+            if "process_count_per_node" in resources and count != workers:
+                raise ValueError("executor.process_count_per_node must match accelerator devices")
+
     def __init__(
         self,
         sweep_config: Dict[str, Any],
@@ -147,6 +182,11 @@ class AzureComputeExecutor(BaseExecutor):
         self.process_count_per_node = self.executor_config.get(
             "process_count_per_node", 1
         )
+        self.validate_resources({"executor": {
+            **self.executor_config,
+            "compute_target": self.compute_target,
+            "environment_name": self.environment_name,
+        }})
 
         # Get dont_wait_for_completion flag (default: False - wait for each job by default)
         self.dont_wait_for_completion = self.executor_config.get(
@@ -202,9 +242,11 @@ class AzureComputeExecutor(BaseExecutor):
         *,
         run_index: int,
         run_name: str,
+        command_template: str | None = None,
     ) -> Optional[str]:
         """Resolve an optional custom Azure submission command."""
-        command_template = self.executor_config.get("command")
+        if command_template is None:
+            command_template = self.executor_config.get("command")
         if command_template is None:
             return None
         if not isinstance(command_template, str):
@@ -258,12 +300,13 @@ class AzureComputeExecutor(BaseExecutor):
             config_path,
             run_index=run_index,
             run_name=run_name,
+            command_template=run_config.get("executor", {}).get("command"),
         )
         if custom_command is not None:
             return custom_command
 
         cmd_list = self.build_command(str(config_path), run_config)
-        return " ".join(cmd_list)
+        return shlex.join(cmd_list)
 
     def _build_datastore_uri(self, datastore_name: str, path: str = "") -> str:
         """
@@ -983,16 +1026,35 @@ class AzureComputeExecutor(BaseExecutor):
             - "tracking_run_id" (Optional[str]): The external tracking run ID
             - "tracking_run_name" (str): The descriptive run name
         """
-        # Read config from disk
-        with open(config_path, "r") as f:
-            run_config = yaml.safe_load(f)
+        from dl_core.utils.artifact_manager import load_launch_config, save_launch_config
+        from dl_core.utils.config import ensure_launchable
 
+        run_config = load_launch_config(
+            config_path, run_name=getattr(self, "_single_run_name", None)
+        )
+        # Resolve per-child resources from frozen inputs. Parallel submissions
+        # must never change the parent's settings or those of another child.
+        resources = {
+            **self.executor_config,
+            "compute_target": self.compute_target,
+            "environment_name": self.environment_name,
+            "environment_version": self.environment_version,
+            **run_config.get("executor", {}),
+        }
+        run_config["executor"] = resources
+        self.validate_resources(run_config)
+        datastore_name = resources.get("datastore_name")
+        original_output = run_config.get("runtime", {}).get("output_dir")
         self._apply_azure_output_dir(run_config)
+        if original_output != run_config["runtime"]["output_dir"]:
+            run_config.mark_source("runtime.output_dir", "azure")
 
         # Keep the name assigned when the sweep config was generated.
-        run_name = run_config.get("runtime", {}).get("name") or self.generate_run_name(
-            run_config, run_index
-        )
+        run_name = run_config["runtime"].get("name")
+        if not run_name:
+            run_name = self.generate_run_name(run_config, run_index)
+            run_config["runtime"]["name"] = run_name
+            run_config.mark_source("runtime.name", "azure")
 
         # Inject tracking metadata for downstream adapters and logs
         self.inject_tracking_params(
@@ -1002,14 +1064,24 @@ class AzureComputeExecutor(BaseExecutor):
             run_name=run_name,
         )
 
-        # Save modified config back to disk
-        with open(config_path, "w") as f:
-            yaml.dump(run_config, f, sort_keys=False)
+        launch_dir = (config_path.parent / "azure_launch" / uuid4().hex).resolve()
+        launch_path = launch_dir / "launch_config.yaml"
+        # Use the pinned SDK's own rules, including .amlignore precedence.
+        if not launch_dir.is_relative_to(Path.cwd()):
+            raise ValueError("Azure launch config must be under the code root (current directory)")
+        ignore = get_ignore_file(Path.cwd())
+        for filename in ("launch_config.yaml", "config.yaml", "config_sources.json"):
+            if ignore.is_file_excluded(launch_dir / filename):
+                raise ValueError(f"{ignore.path} excludes Azure launch input {launch_dir / filename}")
+        if not self.dry_run:
+            ensure_launchable(run_config)
+        save_launch_config(run_config, launch_dir, config_path)
+        command_path = launch_path.relative_to(Path.cwd())
 
         # Setup datastore input (if configured)
         inputs = None
-        if self.datastore_name:
-            datastore_uri = self._build_datastore_uri(self.datastore_name)
+        if datastore_name:
+            datastore_uri = self._build_datastore_uri(datastore_name)
             if not self.dry_run:
                 inputs = {
                     "dataset_path": Input(
@@ -1026,7 +1098,7 @@ class AzureComputeExecutor(BaseExecutor):
                 inputs = {"dataset_path": f"<would mount: {datastore_uri}>"}
 
         command_str = self._resolve_submission_command(
-            config_path,
+            command_path,
             run_config,
             run_index=run_index,
             run_name=run_name,
@@ -1038,28 +1110,35 @@ class AzureComputeExecutor(BaseExecutor):
             self.logger.info("[DRY RUN] Would submit Azure ML job:")
             self.logger.info(f"[DRY RUN]   Display name: {run_name}")
             self.logger.info(f"[DRY RUN]   Parent job: {self.parent_job_name}")
-            self.logger.info(f"[DRY RUN]   Compute: {self.compute_target}")
+            self.logger.info(f"[DRY RUN]   Compute: {resources['compute_target']}")
             if inputs:
                 self.logger.info(
-                    f"[DRY RUN]   Datastore: {self.datastore_name} mounted"
+                    f"[DRY RUN]   Datastore: {datastore_name} mounted"
                 )
             return {
                 "success": True,
                 "tracking_run_name": run_name,
+                "launch_config_path": str(launch_path),
             }  # Dry run - no actual job submitted
 
         # Submit Azure ML job with parent_job_name for nesting
         job = command(
             code=".",
             command=command_str,
-            environment=f"{self.environment_name}@{self.environment_version}",
-            compute=self.compute_target,
+            environment=f"{resources['environment_name']}@{resources['environment_version']}",
+            compute=resources["compute_target"],
             experiment_name=self.experiment_name,
             display_name=run_name,  # Descriptive name from grid params
             description=f"Child run {run_index + 1} from sweep {self.sweep_id}",
             inputs=inputs,  # Mount datastore (None if not configured)
             parent_job_name=self.parent_job_name,  # Nest under parent job
-            environment_variables=self.env_vars,
+            # All ranks share this submission's ID. Keep retry-specific state
+            # out of the frozen configuration and the executor's shared env.
+            environment_variables={
+                "DL_CORE_ATTEMPT_ID": launch_dir.name,
+                "DL_CORE_AUTO_ATTEMPT_ID": launch_dir.name,
+                **self.env_vars,
+            },
         )
 
         # Submit job
@@ -1120,6 +1199,7 @@ class AzureComputeExecutor(BaseExecutor):
             "unknown": job_succeeded is None and not submitted_only,
             "submitted": submitted_only,
             "tracking_run_id": tracking_run_id,
+            "launch_config_path": str(launch_path),
             "tracking_run_name": run_name,
         }
 

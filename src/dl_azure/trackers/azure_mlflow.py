@@ -12,6 +12,8 @@ from azure.identity import DefaultAzureCredential
 
 from dl_core.core import BaseTracker, config_field, register_tracker
 
+from dl_azure.config import normalize_azure_config
+
 
 @register_tracker("azure_mlflow")
 class AzureMlflowTracker(BaseTracker):
@@ -63,7 +65,9 @@ class AzureMlflowTracker(BaseTracker):
         if not azure_config_path.exists():
             return None
 
-        azure_config = json.loads(azure_config_path.read_text(encoding="utf-8"))
+        azure_config = normalize_azure_config(
+            json.loads(azure_config_path.read_text(encoding="utf-8"))
+        )
         client = MLClient(
             credential=DefaultAzureCredential(),
             subscription_id=azure_config["subscription_id"],

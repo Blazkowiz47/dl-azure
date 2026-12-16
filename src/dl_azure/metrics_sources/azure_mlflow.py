@@ -17,6 +17,8 @@ from dl_core.core import register_metrics_source
 from dl_core.metrics_sources.local import LocalMetricsSource, _normalize_metric_key
 from dl_core.project import find_project_root
 
+from dl_azure.config import normalize_azure_config
+
 
 @register_metrics_source("azure_mlflow")
 class AzureMlflowMetricsSource(LocalMetricsSource):
@@ -79,8 +81,8 @@ class AzureMlflowMetricsSource(LocalMetricsSource):
             if downloaded_root is None:
                 return synced_paths
 
-            if force and artifact_dir.exists():
-                shutil.rmtree(artifact_dir)
+            # A refreshed job may contain only the latest attempt. Merge the
+            # downloaded files without deleting earlier diagnostic histories.
             artifact_dir.parent.mkdir(parents=True, exist_ok=True)
             shutil.copytree(downloaded_root, artifact_dir, dirs_exist_ok=True)
 
@@ -440,7 +442,7 @@ class AzureMlflowMetricsSource(LocalMetricsSource):
 
         azure_config_path = self._resolve_azure_config_path(sweep_data)
         with open(azure_config_path, "r", encoding="utf-8") as handle:
-            azure_config = json.load(handle)
+            azure_config = normalize_azure_config(json.load(handle))
 
         client = MLClient(
             credential=DefaultAzureCredential(),
@@ -483,7 +485,11 @@ class AzureMlflowMetricsSource(LocalMetricsSource):
         if not candidates:
             for config_path in download_root.rglob("config.yaml"):
                 candidate = config_path.parent
-                if (candidate / "final").is_dir():
+                if (
+                    (candidate / "final").is_dir()
+                    or (candidate / "resolved_config.yaml").is_file()
+                    or any((candidate / "diagnostics").glob("attempt_*"))
+                ):
                     candidates.append(candidate)
 
         if not candidates:

@@ -7,6 +7,8 @@
 
 - `AzureComputeExecutor`
 - `AzureMlflowCallback`, with configurable per-split metric batch uploads
+- Optional `AzureRecoveryCallback` and `AzureBlobRecoveryStore` for publishing
+  and retrieving committed recovery generations
 - Azure storage helpers
 - AzCopy helpers
 - Generic Azure dataset base wrappers for compute, streaming, frame, and

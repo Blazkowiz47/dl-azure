@@ -222,19 +222,21 @@ def test_azure_mlflow_tracker_setup_sweep_reuses_parent_job_context() -> None:
     }
 
 
+@pytest.mark.parametrize("nested", [False, True])
 def test_azure_mlflow_tracker_discovers_uri_with_v2_sdk(
     tmp_path: Path,
     monkeypatch: MonkeyPatch,
+    nested: bool,
 ) -> None:
     """Workspace discovery should use the supported Azure ML v2 client."""
     azure_config_path = tmp_path / "azure-config.json"
+    settings = (
+        '{"subscription_id": "sub-123", '
+        '"resource_group": "rg-demo", '
+        '"workspace_name": "workspace-demo"}'
+    )
     azure_config_path.write_text(
-        (
-            '{"subscription_id": "sub-123", '
-            '"resource_group": "rg-demo", '
-            '"workspace_name": "workspace-demo"}'
-        ),
-        encoding="utf-8",
+        '{"azure": ' + settings + '}' if nested else settings, encoding="utf-8"
     )
     client_arguments: dict[str, object] = {}
 
@@ -254,6 +256,15 @@ def test_azure_mlflow_tracker_discovers_uri_with_v2_sdk(
         lambda: credential,
     )
     monkeypatch.setattr("dl_azure.trackers.azure_mlflow.MLClient", _FakeMLClient)
+    monkeypatch.setattr(
+        "dl_azure.metrics_sources.azure_mlflow.DefaultAzureCredential", lambda: credential
+    )
+    monkeypatch.setattr("dl_azure.metrics_sources.azure_mlflow.MLClient", _FakeMLClient)
+    source = AzureMlflowMetricsSource()
+    monkeypatch.setattr(source, "_resolve_azure_config_path", lambda _: azure_config_path)
+    assert isinstance(source._get_sync_ml_client({}), _FakeMLClient)
+    assert client_arguments["subscription_id"] == "sub-123"
+    client_arguments.clear()
 
     tracker = AzureMlflowTracker({"azure_config_path": str(azure_config_path)})
 
@@ -494,6 +505,28 @@ def metric_batches(monkeypatch: MonkeyPatch) -> list[list[Metric]]:
         "dl_azure.callbacks.mlflow.time", SimpleNamespace(time=lambda: next(clock))
     )
     return batches
+
+
+def test_azure_snapshot_uses_evaluation_identity_and_existing_batch_schedule(
+    metric_batches: list[list[Metric]],
+) -> None:
+    from dl_core.execution.monitoring import MetricResult
+
+    callback = AzureMlflowCallback(upload_interval=10)
+    callback.set_trainer(_DummyTrainer())
+    callback.run = SimpleNamespace(info=SimpleNamespace(run_id="callback-run"))
+    for evaluation_id, value in [("a", 0.5), ("a", 0.5), ("b", 0.75)]:
+        callback.on_snapshot("validation", 3, evaluation_id, {
+            "validation/accuracy": MetricResult(value),
+            "validation/missing": MetricResult(None),
+        })
+        callback.on_validation_end(3, {"accuracy": value})
+    assert metric_batches == []
+    callback.on_training_end()
+    assert [(m.key, m.step, m.value) for m in metric_batches[0]] == [
+        ("validation/accuracy", 3, 0.5), ("validation/accuracy", 3, 0.75)
+    ]
+    assert len(metric_batches) == 1
 
 
 @pytest.mark.parametrize(
@@ -876,14 +909,16 @@ def test_batch_uploads_preserve_history_in_a_local_mlflow_store(
         mlflow.set_tracking_uri(previous_uri)
 
 
-def test_azure_mlflow_callback_uploads_full_outputs_run_dir_for_local_runs(
+def test_azure_mlflow_callback_excludes_staging_from_local_outputs(
     monkeypatch: MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """Local Azure MLflow runs should upload the full outputs-backed run tree."""
+    """Local Azure MLflow runs must exclude raw recovery uploads."""
     run_dir = tmp_path / "outputs" / "artifacts" / "demo-experiment" / "demo-run"
     (run_dir / "metrics").mkdir(parents=True)
     (run_dir / "metrics" / "summary.json").write_text("{}", encoding="utf-8")
+    (run_dir / "checkpoints" / "recovery_incomplete").mkdir(parents=True)
+    (run_dir / "checkpoints" / "recovery_incomplete" / "shared.pth").write_bytes(b"partial")
     uploads: list[Path] = []
 
     monkeypatch.setattr(
@@ -896,8 +931,7 @@ def test_azure_mlflow_callback_uploads_full_outputs_run_dir_for_local_runs(
                 info=SimpleNamespace(run_id="child-run-999")
             ),
             log_params=lambda *_args, **_kwargs: None,
-            log_artifact=lambda *_args, **_kwargs: None,
-            log_artifacts=lambda path: uploads.append(Path(path)),
+            log_artifact=lambda path, **kwargs: uploads.append(Path(path)),
             end_run=lambda **_kwargs: None,
         ),
     )
@@ -916,7 +950,7 @@ def test_azure_mlflow_callback_uploads_full_outputs_run_dir_for_local_runs(
     assert uploads == []
     callback.on_training_finalized()
 
-    assert uploads == [run_dir]
+    assert uploads == [run_dir / "metrics" / "summary.json"]
 
 
 def test_azure_mlflow_fallback_uploads_final_artifact_paths(

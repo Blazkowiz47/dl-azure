@@ -6,25 +6,15 @@ import json
 from pathlib import Path
 
 import pytest
+import yaml
 
 from dl_core.init_experiment import create_experiment_scaffold
 from dl_core.init_extensions import ProjectNames, ScaffoldContext
 
 from dl_azure.init_extension import (
     AzureInitExtension,
-    _inject_azure_tracking_fields,
     _merged_azure_config,
 )
-
-
-def test_azure_tracking_patch_requires_unclaimed_tracking_block() -> None:
-    """A changed template must not silently omit or duplicate a backend."""
-    with pytest.raises(ValueError, match="Expected one tracking block"):
-        _inject_azure_tracking_fields("fixed: {}\n")
-    with pytest.raises(ValueError, match="already configured"):
-        _inject_azure_tracking_fields("tracking:\n  backend: mlflow\n")
-    content = "tracking:\n  backend: azure_mlflow\n"
-    assert _inject_azure_tracking_fields(content) == content
 
 
 def test_invalid_existing_azure_config_is_not_replaced(tmp_path: Path) -> None:
@@ -130,12 +120,13 @@ def test_azure_init_extension_updates_scaffold_files(tmp_path: Path) -> None:
     presets_text = context.get_file(Path("configs") / "presets.yaml")
     assert presets_text.count("executors:\n") == 1
     assert "  local:\n" in presets_text
-    assert 'executor.compute_target: "<compute-target>"' in presets_text
-    assert 'executor.environment_name: "<environment-name>"' in presets_text
-    assert 'executor.datastore_name: "<datastore-name-or-null>"' in presets_text
-    assert "executor.retry_limit: 0" in presets_text
-    assert "executor.dont_wait_for_completion: false" in presets_text
-    assert 'executor.azure_config_path: "azure-config.json"' in presets_text
+    preset = yaml.safe_load(presets_text)["executors"]["azure"]
+    assert preset["executor.compute_target"] == "<compute-target>"
+    assert preset["executor.environment_name"] == "<environment-name>"
+    assert preset["executor.datastore_name"] == "<datastore-name-or-null>"
+    assert preset["executor.retry_limit"] == 0
+    assert preset["executor.dont_wait_for_completion"] is False
+    assert preset["executor.azure_config_path"] == "azure-config.json"
     assert "executor.command" in context.get_file("README.md")
     assert "executor.command" in context.get_file("AGENTS.md")
     assert "{config_path}" in context.get_file("AGENTS.md")
@@ -148,6 +139,8 @@ def test_azure_init_extension_updates_scaffold_files(tmp_path: Path) -> None:
     assert "azure_logs/" in gitignore_text
     assert "*.log" in gitignore_text
     dataset_file = context.get_file(Path("src") / "datasets" / "demo.py")
+    compile(dataset_file, "demo.py", "exec")
+    assert dataset_file.count("ImageSpec(") == 2
     assert "pad-datasets" not in dataset_file
     assert "dataset.azure.container_name" in dataset_file
     azure_config = json.loads(context.get_file("azure-config.json"))["azure"]
@@ -165,12 +158,28 @@ def test_azure_init_extension_updates_scaffold_files(tmp_path: Path) -> None:
         "  azure:\n"
     ) == 1
 
-    context.set_file(
-        Path("experiments") / "lr_sweep.yaml",
-        "fixed:\n  executors: preset:executors.custom\n",
-    )
-    with pytest.raises(ValueError, match="Azure executor anchor not found"):
+    context.set_file("configs/base.yaml", "dataset: {name: demo}\n")
+    context.set_file("configs/base_sweep.yaml", "tracking: {backend: mlflow}\n")
+    with pytest.raises(ValueError, match="already configured"):
         AzureInitExtension().apply(context)
+    context.set_file("configs/base_sweep.yaml", "tracking: {sweep_name: demo}\n")
+    context.set_file("configs/presets.yaml", "executors: {azure: {executor.compute_target: mine}}\n")
+    context.set_file("experiments/lr_sweep.yaml", "fixed: {executors: 'preset:executors.local'}\n")
+    AzureInitExtension().apply(context)
+    base = yaml.safe_load(context.get_file("configs/base.yaml"))
+    assert base["callbacks"] == {
+        "azure_mlflow": {"type": "azure_mlflow", "run_name": None, "log_config": True}
+    }
+    tracking = yaml.safe_load(context.get_file("configs/base_sweep.yaml"))["tracking"]
+    assert tracking == {"backend": "azure_mlflow", "sweep_name": "demo"}
+    presets = yaml.safe_load(context.get_file("configs/presets.yaml"))
+    assert presets["executors"]["azure"]["executor.compute_target"] == "mine"
+    assert "preset:executors.azure" in context.get_file("experiments/lr_sweep.yaml")
+
+    custom = "fixed: {executors: 'preset:executors.custom'}\n"
+    context.set_file("experiments/lr_sweep.yaml", custom)
+    AzureInitExtension().apply(context)
+    assert context.get_file("experiments/lr_sweep.yaml") == custom
 
 
 def test_azure_init_extension_merges_existing_azure_config(tmp_path: Path) -> None:

@@ -8,6 +8,11 @@ Azure-oriented dataset wrappers on top of `deep-learning-core`.
 Current release: `deep-learning-azure==0.0.30`.
 Requires `deep-learning-core>=0.1.12,<0.2`.
 
+The source checkout's structured scaffold, launch snapshots and optional
+[Azure recovery callback](readme/technical/2_executor_configuration.md#azure-blob-recovery)
+require the matching development revision of `dl-core`. Install both sibling
+checkouts for development. The release information below describes 0.0.30.
+
 ## What's New in 0.0.30?
 
 - Azure MLflow metric uploads support `upload_interval` as an integer for all
@@ -68,6 +73,9 @@ The installed package registers its runtime components through dl-core's
 extension entry points. `dl-init --with-azure` also prepares the experiment
 scaffold, selects `executors.azure` in the example sweep, and creates
 `azure-config.json`.
+The extension merges named callback and executor settings, preserves a
+custom executor selection, and supplies image and label contracts on both
+generated wrappers for local synthetic checks.
 When adding Azure wiring to an existing project, `dl-init` preserves its
 dataset modules. Add project-specific Azure dataset wrappers there if needed.
 
@@ -159,6 +167,8 @@ uploads. Failed chunks remain buffered for another attempt; acknowledged
 chunks are removed. If the final flush fails, the callback logs an error and
 retains its run reference and buffered records so finalization can be retried
 without closing the run prematurely. Buffers live in memory until acknowledged.
+Finalized snapshots use the evaluation ID to suppress duplicate phase
+reports while allowing distinct evaluations at the same step.
 
 ## Azure Job Outputs And Analysis
 
@@ -166,6 +176,11 @@ Azure submissions automatically rewrite the default local `runtime.output_dir`
 from `artifacts` to `outputs/artifacts` inside the remote job. That keeps
 checkpoints, plots, metrics, and other run files under Azure ML's managed
 output directory without changing the local default artifact layout.
+Each submission keeps a separate `azure_launch/<id>/launch_config.yaml`
+beside its input, along with the original declaration and config sources.
+The input file stays unchanged. Resource fields must resolve before dispatch.
+Each job shares its launch ID across ranks through `DL_CORE_ATTEMPT_ID`
+so retries get separate diagnostic directories by default.
 
 When you analyze an Azure-backed sweep with `dl-analyze`, the Azure metrics
 source fetches only the metric histories requested on the CLI, for example:
@@ -188,6 +203,10 @@ uv run dl-sync --sweep experiments/lr_sweep.yaml --artifacts
 
 That downloads the Azure job bundle for each tracked run and patches
 `sweep_tracking.json` with the resolved local artifact paths.
+Jobs interrupted before the final metrics report can still supply their
+launch and resolved settings and `diagnostics/attempt_<id>/` files.
+Use a forced sync to refresh a previously downloaded run. A refresh merges
+files and keeps earlier attempts.
 
 Concrete dataset scaffold examples:
 
