@@ -46,8 +46,6 @@ dev = [
 ]
 
 [tool.uv.sources]
-# Use the coordinated checkouts until these versions are available on PyPI.
-deep-learning-core = { path = "../dl-core", editable = true }
 torch = [{ index = "pytorch-cpu", extra = "dev", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" }]
 
 [[tool.uv.index]]

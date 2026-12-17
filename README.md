@@ -7,9 +7,6 @@ Azure-oriented dataset wrappers on top of `deep-learning-core`.
 
 `deep-learning-azure==0.0.31` requires `deep-learning-core>=0.1.17,<0.2`.
 
-For local development before publication, keep this repository beside
-`dl-core/`. The development lock uses the matching core checkout.
-
 ## What's New in 0.0.31?
 
 - The scaffold merges named callbacks and executor settings. Azure launches
