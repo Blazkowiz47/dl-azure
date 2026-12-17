@@ -5,22 +5,17 @@ Public Azure integration layer for `deep-learning-core`.
 `deep-learning-azure` adds Azure ML execution, Azure storage helpers, and
 Azure-oriented dataset wrappers on top of `deep-learning-core`.
 
-Current release: `deep-learning-azure==0.0.30`.
-Requires `deep-learning-core>=0.1.12,<0.2`.
+`deep-learning-azure==0.0.31` requires `deep-learning-core>=0.1.17,<0.2`.
 
-The source checkout's structured scaffold, launch snapshots and optional
-[Azure recovery callback](readme/technical/2_executor_configuration.md#azure-blob-recovery)
-require the matching development revision of `dl-core`. Install both sibling
-checkouts for development. The release information below describes 0.0.30.
+For local development before publication, keep this repository beside
+`dl-core/`. The development lock uses the matching core checkout.
 
-## What's New in 0.0.30?
+## What's New in 0.0.31?
 
-- Azure MLflow metric uploads support `upload_interval` as an integer for all
-  splits or a mapping with separate `train`, `validation`, and `test` intervals
-- batching preserves every reported metric's value, step, and timestamp without
-  requesting new metric computations; the default still uploads every report
-- terminal reports and teardown flush buffered metrics; failed chunks remain
-  buffered for retry, and finalization keeps the run open if records remain
+- The scaffold merges named callbacks and executor settings. Azure launches
+  use the resolved configuration snapshot.
+- The optional [Azure recovery callback](readme/technical/2_executor_configuration.md#azure-blob-recovery)
+  verifies committed recovery files when transferring checkpoints.
 
 Previous versions are recorded in the [release history](RELEASES.md).
 
@@ -79,8 +74,9 @@ generated wrappers for local synthetic checks.
 When adding Azure wiring to an existing project, `dl-init` preserves its
 dataset modules. Add project-specific Azure dataset wrappers there if needed.
 
-The development lock resolves dl-core from PyPI. Both publish workflows check
-that the locked version matches the declared minimum before building a release.
+Both publish workflows require a PyPI lock for the declared minimum
+version of dl-core. Refresh the lock from PyPI after the core release
+and before publishing the Azure integration.
 
 The Azure executor is sweep-oriented. Use
 `uv run dl-sweep experiments/lr_sweep.yaml --dry-run` before the first real

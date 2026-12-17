@@ -799,7 +799,7 @@ wheels = [
 
 [[package]]
 name = "deep-learning-azure"
-version = "0.0.30"
+version = "0.0.31"
 source = { editable = "." }
 dependencies = [
     { name = "azure-ai-ml" },
@@ -830,7 +830,7 @@ requires-dist = [
     { name = "azure-identity", specifier = "==1.25.1" },
     { name = "azure-storage-blob", specifier = "==12.19.0" },
     { name = "azureml-mlflow", specifier = "==1.60.0.post1" },
-    { name = "deep-learning-core", specifier = ">=0.1.12,<0.2" },
+    { name = "deep-learning-core", editable = "../dl-core" },
     { name = "filelock", specifier = ">=3,<4" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
     { name = "pytest-cov", marker = "extra == 'dev'", specifier = ">=5.0" },
@@ -845,8 +845,8 @@ provides-extras = ["webdataset", "dev"]
 
 [[package]]
 name = "deep-learning-core"
-version = "0.1.12"
-source = { registry = "https://pypi.org/simple" }
+version = "0.1.17"
+source = { editable = "../dl-core" }
 dependencies = [
     { name = "albumentations" },
     { name = "gymnasium" },
@@ -862,10 +862,34 @@ dependencies = [
     { name = "torch", version = "2.14.0+cpu", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
     { name = "tqdm" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/55/19/f24886a032f4687aa8765fd377ed102189d592a9607dc84eaf75ed90ae5b/deep_learning_core-0.1.12.tar.gz", hash = "sha256:24a98380f5ef63444b13d7a02af2674ef62af81ad95d06890ae8dc5c07276829", size = 670483, upload-time = "2026-09-30T11:00:02.863Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/24/c0/8a0c61027bbd1c12959d69f70165e7cc4e96d0af7caa52057882f1ef1877/deep_learning_core-0.1.12-py3-none-any.whl", hash = "sha256:4965270113b5e6c86bcac6ffb0017f42e5972e035fefbb9659c9782794771bdb", size = 346596, upload-time = "2026-09-30T11:00:01.27Z" },
+
+[package.metadata]
+requires-dist = [
+    { name = "albumentations", specifier = ">=2.0.8,<3" },
+    { name = "deep-learning-azure", marker = "extra == 'azure'", editable = "." },
+    { name = "deep-learning-mlflow", marker = "extra == 'mlflow'", editable = "../dl-mlflow" },
+    { name = "deep-learning-wandb", marker = "extra == 'wandb'", editable = "../dl-wandb" },
+    { name = "gymnasium", specifier = ">=1.3,<2" },
+    { name = "numpy" },
+    { name = "opencv-python-headless" },
+    { name = "psutil" },
+    { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
+    { name = "pytest-cov", marker = "extra == 'dev'", specifier = ">=5.0" },
+    { name = "pyyaml" },
+    { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.12" },
+    { name = "scikit-learn" },
+    { name = "tomli", marker = "python_full_version < '3.11'", specifier = ">=2" },
+    { name = "torch", specifier = ">2.3" },
+    { name = "torch", marker = "platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'dev'", specifier = ">2.3", index = "https://download.pytorch.org/whl/cpu", conflict = { package = "deep-learning-core", extra = "dev" } },
+    { name = "torch", marker = "(platform_machine != 'x86_64' and extra == 'dev') or (sys_platform != 'linux' and extra == 'dev')", specifier = ">2.3" },
+    { name = "torchvision", marker = "platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'dev'", index = "https://download.pytorch.org/whl/cpu", conflict = { package = "deep-learning-core", extra = "dev" } },
+    { name = "torchvision", marker = "(platform_machine != 'x86_64' and extra == 'dev') or (sys_platform != 'linux' and extra == 'dev')" },
+    { name = "tqdm" },
+    { name = "twine", marker = "extra == 'dev'", specifier = ">=6.0" },
+    { name = "webdataset", marker = "extra == 'dev'", specifier = ">=1,<2" },
+    { name = "webdataset", marker = "extra == 'webdataset'", specifier = ">=1,<2" },
 ]
+provides-extras = ["webdataset", "azure", "mlflow", "wandb", "dev"]
 
 [[package]]
 name = "docutils"

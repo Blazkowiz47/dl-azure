@@ -133,7 +133,7 @@ def test_azure_init_extension_updates_scaffold_files(tmp_path: Path) -> None:
     assert '"subscription_id": "<subscription-id>"' in context.get_file(
         "azure-config.json"
     )
-    assert '"deep-learning-azure"' in context.get_file("pyproject.toml")
+    assert '"deep-learning-azure>=0.0.31,<0.1"' in context.get_file("pyproject.toml")
     gitignore_text = context.get_file(".gitignore")
     assert "outputs/" in gitignore_text
     assert "azure_logs/" in gitignore_text

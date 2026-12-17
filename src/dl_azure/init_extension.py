@@ -290,7 +290,7 @@ class AzureInitExtension(InitExtension):
 
     def apply(self, context: ScaffoldContext) -> None:
         """Apply Azure-specific scaffold mutations."""
-        context.add_dependency("deep-learning-azure")
+        context.add_dependency("deep-learning-azure>=0.0.31,<0.1")
         context.add_gitignore_patterns("outputs/", "azure_logs/", "*.log")
         context.append_bootstrap_import("import dl_azure  # noqa: F401")
         context.append_readme_note(

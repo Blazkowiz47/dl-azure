@@ -3,6 +3,15 @@
 The main README shows only the latest release. This page preserves the
 release-by-release changes.
 
+## 0.0.31
+
+- The scaffold merges named callbacks and executor settings. Azure launches
+  use the resolved configuration snapshot.
+- The optional Azure recovery callback
+  verifies committed recovery files when transferring checkpoints.
+- Generated projects require `deep-learning-azure>=0.0.31,<0.1` and the
+  package requires `deep-learning-core>=0.1.17,<0.2`.
+
 ## 0.0.30
 
 - Azure MLflow's `upload_interval` accepts a positive integer for every split
